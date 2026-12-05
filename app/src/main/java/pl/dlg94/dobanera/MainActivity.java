@@ -63,6 +63,7 @@ public class MainActivity extends Activity {
     ClipboardManager clipboard;
 
     WebView allegro, panel;
+    FrameLayout content;
     Button tabAllegro, tabPanel;
     ProgressBar progress;
     boolean onPanel;
@@ -86,6 +87,7 @@ public class MainActivity extends Activity {
         buildUi();
 
         CookieManager.getInstance().setAcceptCookie(true);
+        WebView.setWebContentsDebuggingEnabled(true); // diagnoza przez chrome://inspect (USB)
         allegro.loadUrl(ALLEGRO_URL);
         panel.loadUrl(PANEL_URL);
         showAllegro();
@@ -126,6 +128,11 @@ public class MainActivity extends Activity {
     }
 
     void goBack() {
+        if (popup != null) {
+            if (popup.canGoBack()) popup.goBack();
+            else closePopup();
+            return;
+        }
         WebView w = onPanel ? panel : allegro;
         if (w.canGoBack()) w.goBack();
         else if (onPanel) showAllegro();
@@ -195,7 +202,7 @@ public class MainActivity extends Activity {
         progress.setMax(100);
         progress.setVisibility(View.GONE);
 
-        FrameLayout content = new FrameLayout(this);
+        content = new FrameLayout(this);
         allegro = makeWebView();
         panel = makeWebView();
         content.addView(allegro, new FrameLayout.LayoutParams(-1, -1));
@@ -219,6 +226,15 @@ public class MainActivity extends Activity {
         tabAllegro.setOnClickListener(v -> showAllegro());
         tabPanel.setOnClickListener(v -> showPanel());
         reload.setOnClickListener(v -> (onPanel ? panel : allegro).reload());
+        // Przytrzymaj ⟳ → otwórz bieżącą stronę w zwykłej przeglądarce
+        reload.setOnLongClickListener(v -> {
+            String u = (onPanel ? panel : allegro).getUrl();
+            try {
+                if (u != null) startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(u)));
+            } catch (Exception ignored) {
+            }
+            return true;
+        });
         add.setOnClickListener(v -> onAddButton());
 
         setupAllegro();
@@ -248,7 +264,8 @@ public class MainActivity extends Activity {
         s.setDomStorageEnabled(true);
         s.setLoadWithOverviewMode(true);
         s.setUseWideViewPort(true);
-        s.setSupportMultipleWindows(false); // window.open → ta sama karta (przechwytujemy niżej)
+        s.setSupportMultipleWindows(true); // window.open / logowanie w okienku → onCreateWindow
+        s.setMixedContentMode(WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE);
         s.setJavaScriptCanOpenWindowsAutomatically(true);
         // Zwykły mobilny Chrome zamiast „WebView” – mniej blokad po stronie stron.
         s.setUserAgentString(s.getUserAgentString().replace("; wv", "").replaceAll("Version/\\S+ ", ""));
@@ -264,6 +281,11 @@ public class MainActivity extends Activity {
                     progress.setProgress(p);
                     progress.setVisibility(p < 100 ? View.VISIBLE : View.GONE);
                 }
+            }
+
+            @Override
+            public boolean onCreateWindow(WebView view, boolean isDialog, boolean userGesture, android.os.Message msg) {
+                return openPopup(msg);
             }
 
             @Override
@@ -293,17 +315,13 @@ public class MainActivity extends Activity {
         allegro.setWebViewClient(new WebViewClient() {
             @Override
             public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest req) {
-                Uri u = req.getUrl();
-                String scheme = u.getScheme() == null ? "" : u.getScheme();
-                if (PANEL_HOST.equalsIgnoreCase(u.getHost())) {
-                    // Zakładka „Do banera” przechodzi do panelu → otwieramy to w karcie Panel.
-                    cancel(bookmarkletTimeout);
-                    panel.loadUrl(u.toString());
-                    showPanel();
-                    return true;
-                }
-                // allegro://, intent:// itp. – zostajemy w przeglądarce w aplikacji
-                return !scheme.startsWith("http");
+                return filterNav(view, req);
+            }
+
+            @Override
+            public boolean onRenderProcessGone(WebView view, android.webkit.RenderProcessGoneDetail d) {
+                recreate();
+                return true;
             }
 
             @Override
@@ -325,6 +343,101 @@ public class MainActivity extends Activity {
         });
     }
 
+    /**
+     * Wspólne reguły nawigacji: tylko główna ramka; link do panelu → karta Panel;
+     * intent:// (np. „otwórz w aplikacji Allegro”) → strona zapasowa w tej samej karcie.
+     */
+    boolean filterNav(WebView view, WebResourceRequest req) {
+        if (!req.isForMainFrame()) return false;
+        Uri u = req.getUrl();
+        String url = u.toString();
+        String scheme = u.getScheme() == null ? "" : u.getScheme().toLowerCase();
+        if (scheme.equals("http") || scheme.equals("https")) {
+            if (view != panel && PANEL_HOST.equalsIgnoreCase(u.getHost())) {
+                // Zakładka „Do banera” przechodzi do panelu → otwieramy to w karcie Panel.
+                cancel(bookmarkletTimeout);
+                if (view == popup) closePopup();
+                panel.loadUrl(url);
+                showPanel();
+                return true;
+            }
+            return false;
+        }
+        if (scheme.equals("intent")) {
+            try {
+                Intent it = Intent.parseUri(url, Intent.URI_INTENT_SCHEME);
+                String fb = it.getStringExtra("browser_fallback_url");
+                if (fb != null && fb.startsWith("http")) view.loadUrl(fb);
+            } catch (Exception ignored) {
+            }
+            return true;
+        }
+        if (scheme.equals("about") || scheme.equals("data") || scheme.equals("blob") || scheme.equals("javascript")) {
+            return false;
+        }
+        // allegro://, market:// itp. – zostajemy w przeglądarce w aplikacji
+        return true;
+    }
+
+    // ---------------------------------------------------------------- okienka (logowanie Google/Apple, window.open)
+
+    WebView popup;
+    View popupBox;
+
+    boolean openPopup(android.os.Message resultMsg) {
+        closePopup();
+        WebView p = makeWebView();
+        p.setWebViewClient(new WebViewClient() {
+            @Override
+            public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest req) {
+                return filterNav(view, req);
+            }
+
+            @Override
+            public void onPageStarted(WebView view, String url, android.graphics.Bitmap favicon) {
+                Uri u = Uri.parse(url);
+                if (PANEL_HOST.equalsIgnoreCase(u.getHost())) {
+                    // window.open do panelu (zakładka „Do banera”) → karta Panel
+                    view.stopLoading();
+                    cancel(bookmarkletTimeout);
+                    closePopup();
+                    panel.loadUrl(url);
+                    showPanel();
+                }
+            }
+        });
+        p.setWebChromeClient(new WebChromeClient() {
+            @Override
+            public void onCloseWindow(WebView w) {
+                closePopup();
+            }
+        });
+
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setBackgroundColor(Color.WHITE);
+        Button close = barButton("✕ Zamknij okno");
+        close.setBackgroundColor(0xFF444444);
+        close.setOnClickListener(v -> closePopup());
+        box.addView(close, new LinearLayout.LayoutParams(-1, dp(40)));
+        box.addView(p, new LinearLayout.LayoutParams(-1, 0, 1));
+        content.addView(box, new FrameLayout.LayoutParams(-1, -1));
+        popup = p;
+        popupBox = box;
+
+        WebView.WebViewTransport t = (WebView.WebViewTransport) resultMsg.obj;
+        t.setWebView(p);
+        resultMsg.sendToTarget();
+        return true;
+    }
+
+    void closePopup() {
+        if (popupBox != null) content.removeView(popupBox);
+        if (popup != null) popup.destroy();
+        popup = null;
+        popupBox = null;
+    }
+
     // ---------------------------------------------------------------- karta Panel
 
     void setupPanel() {
@@ -333,7 +446,7 @@ public class MainActivity extends Activity {
             @Override
             public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest req) {
                 Uri u = req.getUrl();
-                if (PANEL_HOST.equalsIgnoreCase(u.getHost())) return false;
+                if (!req.isForMainFrame() || PANEL_HOST.equalsIgnoreCase(u.getHost())) return false;
                 // Linki z panelu (np. podgląd oferty) – w zewnętrznej przeglądarce.
                 try {
                     startActivity(new Intent(Intent.ACTION_VIEW, u));
