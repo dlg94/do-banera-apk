@@ -34,6 +34,9 @@ import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
+import android.widget.ScrollView;
+import android.widget.Switch;
+import android.widget.TextView;
 import android.widget.Toast;
 import android.window.OnBackInvokedDispatcher;
 
@@ -76,6 +79,13 @@ public class MainActivity extends Activity {
     JSONObject pendingFill;
     Runnable bookmarkletTimeout, openOfferTimeout;
     AlertDialog askDialog;
+    /** Do kiedy (ms) wolno automatycznie kliknąć „Dodaj ofertę” w panelu. */
+    long autoSubmitUntil;
+
+    static final String OPT_AUTO_SUBMIT = "autoSubmit";
+    static final String OPT_ASK = "askOnCopy";
+    static final String OPT_WATCH_CLIPBOARD = "watchClipboard";
+    static final String OPT_START_PANEL = "startPanel";
 
     // ---------------------------------------------------------------- cykl życia
 
@@ -90,7 +100,8 @@ public class MainActivity extends Activity {
         WebView.setWebContentsDebuggingEnabled(true); // diagnoza przez chrome://inspect (USB)
         allegro.loadUrl(ALLEGRO_URL);
         panel.loadUrl(PANEL_URL);
-        showAllegro();
+        if (prefs.getBoolean(OPT_START_PANEL, false)) showPanel();
+        else showAllegro();
 
         clipboard.addPrimaryClipChangedListener(() -> h.postDelayed(() -> checkClipboard(true), 150));
 
@@ -112,7 +123,7 @@ public class MainActivity extends Activity {
     public void onWindowFocusChanged(boolean hasFocus) {
         super.onWindowFocusChanged(hasFocus);
         // Schowek można czytać dopiero gdy aplikacja ma fokus (Android 10+).
-        if (hasFocus) h.postDelayed(() -> checkClipboard(false), 300);
+        if (hasFocus && prefs.getBoolean(OPT_WATCH_CLIPBOARD, true)) h.postDelayed(() -> checkClipboard(false), 300);
     }
 
     @Override
@@ -196,7 +207,11 @@ public class MainActivity extends Activity {
         LinearLayout.LayoutParams addLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(36));
         addLp.setMargins(dp(4), 0, dp(4), 0);
         bar.addView(add, addLp);
-        bar.addView(reload, new LinearLayout.LayoutParams(dp(48), dp(48)));
+        bar.addView(reload, new LinearLayout.LayoutParams(dp(42), dp(48)));
+        Button settings = barButton("⚙");
+        settings.setTextSize(20);
+        settings.setOnClickListener(v -> showSettings());
+        bar.addView(settings, new LinearLayout.LayoutParams(dp(42), dp(48)));
 
         progress = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
         progress.setMax(100);
@@ -470,11 +485,15 @@ public class MainActivity extends Activity {
                         String r = jsString(v);
                         if ("ok".equals(r)) {
                             pendingFill = null;
-                            toast("Sprawdź pola i kliknij „Dodaj ofertę”");
+                            if (autoSubmitArmed()) h.postDelayed(() -> autoSubmit(view), 600);
+                            else toast("Sprawdź pola i kliknij „Dodaj ofertę”");
                         } else if (path.startsWith("/login")) {
                             toast("Zaloguj się – potem uzupełnię formularz");
                         }
                     });
+                } else if (autoSubmitArmed() && !path.startsWith("/login")) {
+                    // Formularz wypełniła zakładka „Do banera” – daj jej chwilę.
+                    h.postDelayed(() -> autoSubmit(view), 1200);
                 }
             }
         });
@@ -513,6 +532,10 @@ public class MainActivity extends Activity {
         if (askDialog != null && askDialog.isShowing()) return;
         boolean here = fromCopy && !onPanel;
         markHandled(link);
+        if (!prefs.getBoolean(OPT_ASK, true)) {
+            startAdd(link, here);
+            return;
+        }
         askDialog = new AlertDialog.Builder(this)
                 .setTitle("Dodać do banera?")
                 .setMessage(shorten(link) + "\n\nTytuł, cenę i zdjęcie pobiorę z oferty.")
@@ -526,6 +549,7 @@ public class MainActivity extends Activity {
      */
     void startAdd(String link, boolean here) {
         markHandled(link);
+        autoSubmitUntil = prefs.getBoolean(OPT_AUTO_SUBMIT, false) ? System.currentTimeMillis() + 120000 : 0;
         String cur = allegro.getUrl();
         String idCur = offerId(cur), idLink = offerId(link);
         boolean sameOffer = idCur != null && (idLink == null ? here : idLink.equals(idCur));
@@ -586,6 +610,90 @@ public class MainActivity extends Activity {
         pendingFill = data;
         showPanel();
         panel.loadUrl(PANEL_URL);
+    }
+
+    boolean autoSubmitArmed() {
+        return autoSubmitUntil > System.currentTimeMillis();
+    }
+
+    void autoSubmit(WebView view) {
+        if (!autoSubmitArmed()) return;
+        view.evaluateJavascript(JS_SUBMIT, v -> {
+            String r = jsString(v);
+            if ("ok".equals(r)) {
+                autoSubmitUntil = 0;
+                toast("Dodano do banera ✓");
+            } else if ("empty".equals(r)) {
+                toast("Formularz jest pusty – sprawdź pola i kliknij „Dodaj ofertę”");
+            }
+        });
+    }
+
+    // ---------------------------------------------------------------- ustawienia
+
+    Switch option(LinearLayout box, String key, boolean def, String title, String hint) {
+        Switch sw = new Switch(this);
+        sw.setText(title);
+        sw.setTextSize(16);
+        sw.setChecked(prefs.getBoolean(key, def));
+        sw.setPadding(0, dp(12), 0, dp(2));
+        sw.setOnCheckedChangeListener((b, on) -> prefs.edit().putBoolean(key, on).apply());
+        box.addView(sw);
+        TextView t = new TextView(this);
+        t.setText(hint);
+        t.setTextSize(13);
+        t.setTextColor(0xFF777777);
+        t.setPadding(0, 0, dp(48), dp(6));
+        box.addView(t);
+        return sw;
+    }
+
+    void showSettings() {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(22), dp(4), dp(22), dp(8));
+
+        option(box, OPT_ASK, true, "Pytaj przed dodaniem",
+                "Po skopiowaniu linku pokaż „Dodać do banera?”. Wyłączone – dodawanie startuje od razu.");
+        option(box, OPT_AUTO_SUBMIT, false, "Sam klikaj „Dodaj ofertę”",
+                "Po wypełnieniu formularza aplikacja od razu zapisze ofertę, bez sprawdzania pól.");
+        option(box, OPT_WATCH_CLIPBOARD, true, "Sprawdzaj schowek po powrocie",
+                "Gdy skopiujesz link w aplikacji Allegro i wrócisz tutaj, aplikacja go zauważy.");
+        option(box, OPT_START_PANEL, false, "Startuj od karty Panel",
+                "Po uruchomieniu pokaż panel zamiast Allegro.");
+
+        Button refresh = new Button(this);
+        refresh.setAllCaps(false);
+        refresh.setText("Odśwież zakładkę „➕ Do banera”");
+        refresh.setOnClickListener(v -> {
+            prefs.edit().remove("bookmarklet").apply();
+            panel.loadUrl(PANEL_URL);
+            toast("Pobiorę ją ponownie z panelu");
+        });
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.topMargin = dp(12);
+        box.addView(refresh, lp);
+
+        TextView ver = new TextView(this);
+        String bm = prefs.getString("bookmarklet", null) != null ? "pobrana" : "jeszcze nie pobrana (otwórz Panel po zalogowaniu)";
+        String vn = "";
+        try {
+            vn = getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
+        } catch (Exception ignored) {
+        }
+        ver.setText("Zakładka: " + bm + "\nWersja " + vn);
+        ver.setTextSize(12);
+        ver.setTextColor(0xFF999999);
+        ver.setPadding(0, dp(10), 0, 0);
+        box.addView(ver);
+
+        ScrollView sv = new ScrollView(this);
+        sv.addView(box);
+        new AlertDialog.Builder(this)
+                .setTitle("Ustawienia")
+                .setView(sv)
+                .setPositiveButton("Gotowe", null)
+                .show();
     }
 
     // ---------------------------------------------------------------- pomocnicze
@@ -677,6 +785,15 @@ public class MainActivity extends Activity {
             "var n=parseFloat(String(o.price).replace(/\\s/g,'').replace(',','.'));" +
             "if(!isNaN(n))o.price=n.toFixed(2).replace('.',',').replace(/\\B(?=(\\d{3})+(?!\\d))/g,' ')+' zł';" +
             "return o})()";
+
+    /** Klika „Dodaj ofertę” – tylko w formularzu z polem zdjęcia i z linkiem do Allegro. */
+    static final String JS_SUBMIT =
+            "(function(){var f=[].slice.call(document.forms).filter(function(f){return f.querySelector('input[name=image]')})[0];" +
+            "if(!f)return 'noform';" +
+            "var has=[].slice.call(f.querySelectorAll('input,textarea')).some(function(e){return /allegro\\./i.test(e.value||'')&&!/image|zdj|img/i.test(e.name||'')});" +
+            "if(!has)return 'empty';" +
+            "var b=f.querySelector('button[type=submit],input[type=submit],button:not([type])');" +
+            "if(f.requestSubmit)f.requestSubmit(b||undefined);else if(b)b.click();else f.submit();return 'ok'})()";
 
     /** Wypełnia formularz „Dodaj ofertę” w panelu (pola rozpoznawane po nazwie / etykiecie). */
     static final String JS_FILL =
