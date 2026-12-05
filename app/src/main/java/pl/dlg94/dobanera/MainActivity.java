@@ -56,6 +56,7 @@ public class MainActivity extends Activity {
     static final String PANEL_HOST = "api-allegro.d4g.pl";
     static final String PANEL_URL = "https://" + PANEL_HOST + "/admin";
     static final String ALLEGRO_URL = "https://allegro.pl/";
+    static final String SHARE_URL = "https://allegro.pl/moje-allegro/zakupy/allegro-share";
     static final int ORANGE = 0xFFFF5A00;
 
     static final Pattern URL_RE = Pattern.compile("https?://[^\\s\"'<>]+");
@@ -67,7 +68,7 @@ public class MainActivity extends Activity {
 
     WebView allegro, panel;
     FrameLayout content;
-    Button tabAllegro, tabPanel;
+    Button tabAllegro, tabShare, tabPanel;
     ProgressBar progress;
     boolean onPanel;
 
@@ -172,7 +173,7 @@ public class MainActivity extends Activity {
         Button b = new Button(this);
         b.setText(text);
         b.setAllCaps(false);
-        b.setTextSize(14);
+        b.setTextSize(13);
         b.setTextColor(Color.WHITE);
         b.setBackgroundColor(Color.TRANSPARENT);
         b.setPadding(dp(10), 0, dp(10), 0);
@@ -192,8 +193,9 @@ public class MainActivity extends Activity {
         bar.setBackgroundColor(0xFF222222);
 
         tabAllegro = barButton("Allegro");
+        tabShare = barButton("Share");
         tabPanel = barButton("Panel");
-        Button add = barButton("➕ Do banera");
+        Button add = barButton("➕ Baner");
         GradientDrawable bg = new GradientDrawable();
         bg.setColor(ORANGE);
         bg.setCornerRadius(dp(18));
@@ -203,6 +205,7 @@ public class MainActivity extends Activity {
 
         LinearLayout.LayoutParams tabLp = new LinearLayout.LayoutParams(0, dp(48), 1);
         bar.addView(tabAllegro, tabLp);
+        bar.addView(tabShare, new LinearLayout.LayoutParams(0, dp(48), 1));
         bar.addView(tabPanel, new LinearLayout.LayoutParams(0, dp(48), 1));
         LinearLayout.LayoutParams addLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(36));
         addLp.setMargins(dp(4), 0, dp(4), 0);
@@ -238,7 +241,16 @@ public class MainActivity extends Activity {
             return ins;
         });
 
-        tabAllegro.setOnClickListener(v -> showAllegro());
+        tabAllegro.setOnClickListener(v -> {
+            // Z karty Share wracamy na stronę główną Allegro.
+            if (!onPanel && isShare(allegro.getUrl())) allegro.loadUrl(ALLEGRO_URL);
+            showAllegro();
+        });
+        tabShare.setOnClickListener(v -> {
+            if (!isShare(allegro.getUrl())) allegro.loadUrl(SHARE_URL);
+            showAllegro();
+            markTabs(true);
+        });
         tabPanel.setOnClickListener(v -> showPanel());
         reload.setOnClickListener(v -> (onPanel ? panel : allegro).reload());
         // Przytrzymaj ⟳ → otwórz bieżącą stronę w zwykłej przeglądarce
@@ -260,7 +272,18 @@ public class MainActivity extends Activity {
         onPanel = false;
         allegro.setVisibility(View.VISIBLE);
         panel.setVisibility(View.GONE);
-        tabAllegro.setTextColor(ORANGE);
+        markTabs(isShare(allegro.getUrl()));
+    }
+
+    static boolean isShare(String url) {
+        return url != null && url.contains("/moje-allegro/zakupy/allegro-share");
+    }
+
+    /** Podświetla kartę Allegro albo Share (obie pokazują tę samą przeglądarkę Allegro). */
+    void markTabs(boolean share) {
+        if (onPanel) return;
+        tabAllegro.setTextColor(share ? Color.WHITE : ORANGE);
+        tabShare.setTextColor(share ? ORANGE : Color.WHITE);
         tabPanel.setTextColor(Color.WHITE);
     }
 
@@ -270,6 +293,7 @@ public class MainActivity extends Activity {
         allegro.setVisibility(View.GONE);
         tabPanel.setTextColor(ORANGE);
         tabAllegro.setTextColor(Color.WHITE);
+        tabShare.setTextColor(Color.WHITE);
     }
 
     WebView makeWebView() {
@@ -348,6 +372,7 @@ public class MainActivity extends Activity {
             @Override
             public void onPageFinished(WebView view, String url) {
                 view.evaluateJavascript(JS_CLIPBOARD_HOOK, null);
+                markTabs(isShare(url));
                 if (pendingShareLink != null && offerId(url) != null) {
                     String link = pendingShareLink;
                     pendingShareLink = null;

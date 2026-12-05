@@ -15,7 +15,8 @@ kopiujesz link Allegro Share i jednym kliknięciem dodajesz ofertę do swojego b
   **Dodaj ofertę**.
 - Jeśli zakładki jeszcze nie ma (przed pierwszym otwarciem panelu po zalogowaniu), aplikacja sama odczytuje
   dane z oferty i wypełnia formularz.
-- Przycisk **➕ Do banera** na górze: bierze link ze schowka albo prosi o wklejenie.
+- Karta **Share** otwiera Moje Allegro → Allegro Share.
+- Przycisk **➕ Baner** na górze: bierze link ze schowka albo prosi o wklejenie.
 
 ## Pobieranie
 
