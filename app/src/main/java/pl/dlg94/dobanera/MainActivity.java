@@ -42,6 +42,11 @@ import android.window.OnBackInvokedDispatcher;
 
 import org.json.JSONObject;
 
+import java.io.ByteArrayOutputStream;
+import java.io.InputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
+
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -88,6 +93,11 @@ public class MainActivity extends Activity {
     static final String OPT_WATCH_CLIPBOARD = "watchClipboard";
     static final String OPT_START_PANEL = "startPanel";
 
+    static final String REPO = "dlg94/do-banera-apk";
+    static final String RELEASES_API = "https://api.github.com/repos/" + REPO + "/releases/latest";
+    static final String APK_URL = "https://github.com/" + REPO + "/releases/latest/download/DoBanera.apk";
+    static final long UPDATE_EVERY_MS = 12L * 3600 * 1000;
+
     // ---------------------------------------------------------------- cykl życia
 
     @Override
@@ -111,6 +121,7 @@ public class MainActivity extends Activity {
                     OnBackInvokedDispatcher.PRIORITY_DEFAULT, this::goBack);
         }
         handleIntent(getIntent());
+        h.postDelayed(() -> checkUpdate(false), 4000);
     }
 
     @Override
@@ -699,6 +710,14 @@ public class MainActivity extends Activity {
         lp.topMargin = dp(12);
         box.addView(refresh, lp);
 
+        Button upd = new Button(this);
+        upd.setAllCaps(false);
+        upd.setText("Sprawdź aktualizacje");
+        upd.setOnClickListener(v -> checkUpdate(true));
+        LinearLayout.LayoutParams lp2 = new LinearLayout.LayoutParams(-1, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp2.topMargin = dp(6);
+        box.addView(upd, lp2);
+
         TextView ver = new TextView(this);
         String bm = prefs.getString("bookmarklet", null) != null ? "pobrana" : "jeszcze nie pobrana (otwórz Panel po zalogowaniu)";
         String vn = "";
@@ -718,6 +737,85 @@ public class MainActivity extends Activity {
                 .setTitle("Ustawienia")
                 .setView(sv)
                 .setPositiveButton("Gotowe", null)
+                .show();
+    }
+
+    // ---------------------------------------------------------------- aktualizacje (GitHub Releases)
+
+    String myVersion() {
+        try {
+            return getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
+        } catch (Exception e) {
+            return "0";
+        }
+    }
+
+    /** -1, 0, 1 – porównanie wersji typu 1.2.0 (brakujące części = 0, litery pomijane). */
+    static int compareVersions(String a, String b) {
+        String[] x = a.replaceAll("[^0-9.]", "").split("\\."), y = b.replaceAll("[^0-9.]", "").split("\\.");
+        for (int i = 0; i < Math.max(x.length, y.length); i++) {
+            long p = i < x.length && !x[i].isEmpty() ? Long.parseLong(x[i]) : 0;
+            long q = i < y.length && !y[i].isEmpty() ? Long.parseLong(y[i]) : 0;
+            if (p != q) return p < q ? -1 : 1;
+        }
+        return 0;
+    }
+
+    /** Sprawdza najnowsze wydanie na GitHubie. Automatycznie co 12 h, ręcznie z Ustawień. */
+    void checkUpdate(boolean manual) {
+        long now = System.currentTimeMillis();
+        if (!manual && now - prefs.getLong("updChecked", 0) < UPDATE_EVERY_MS) return;
+        prefs.edit().putLong("updChecked", now).apply();
+        if (manual) toast("Sprawdzam…");
+        new Thread(() -> {
+            String tag = null, notes = "";
+            try {
+                HttpURLConnection c = (HttpURLConnection) new URL(RELEASES_API).openConnection();
+                c.setConnectTimeout(10000);
+                c.setReadTimeout(10000);
+                c.setRequestProperty("Accept", "application/vnd.github+json");
+                c.setRequestProperty("User-Agent", "DoBanera-Android");
+                if (c.getResponseCode() == 200) {
+                    ByteArrayOutputStream out = new ByteArrayOutputStream();
+                    try (InputStream in = c.getInputStream()) {
+                        byte[] buf = new byte[8192];
+                        int n;
+                        while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+                    }
+                    JSONObject j = new JSONObject(out.toString("UTF-8"));
+                    tag = j.optString("tag_name", null);
+                    notes = j.optString("body", "");
+                }
+                c.disconnect();
+            } catch (Exception ignored) {
+            }
+            final String t = tag, body = notes;
+            h.post(() -> onUpdateInfo(t, body, manual));
+        }).start();
+    }
+
+    void onUpdateInfo(String tag, String notes, boolean manual) {
+        if (isFinishing()) return;
+        if (tag == null) {
+            if (manual) toast("Nie udało się sprawdzić – brak internetu albo GitHub nie odpowiada");
+            return;
+        }
+        String latest = tag.replaceFirst("^[vV]", ""), mine = myVersion();
+        if (compareVersions(latest, mine) <= 0) {
+            if (manual) toast("Masz najnowszą wersję (" + mine + ")");
+            return;
+        }
+        if (!manual && tag.equals(prefs.getString("updSkip", ""))) return;
+        String msg = "Dostępna jest wersja " + latest + " (masz " + mine + ").";
+        notes = notes.replaceAll("(?m)^\\*\\*Full Changelog\\*\\*.*$", "").replaceAll("##+ ?", "").trim();
+        if (!notes.isEmpty()) msg += "\n\nCo nowego:\n" + (notes.length() > 600 ? notes.substring(0, 600) + "…" : notes);
+        msg += "\n\nPo pobraniu otwórz plik DoBanera.apk i zainstaluj – ustawienia i logowanie zostaną.";
+        new AlertDialog.Builder(this)
+                .setTitle("Nowa wersja aplikacji")
+                .setMessage(msg)
+                .setPositiveButton("Pobierz", (d, w) -> startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(APK_URL))))
+                .setNegativeButton("Później", null)
+                .setNeutralButton("Pomiń tę wersję", (d, w) -> prefs.edit().putString("updSkip", tag).apply())
                 .show();
     }
 

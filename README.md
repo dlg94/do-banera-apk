@@ -20,8 +20,14 @@ kopiujesz link Allegro Share i jednym kliknięciem dodajesz ofertę do swojego b
 
 ## Pobieranie
 
-Repozytorium jest prywatne. APK: zakładka **Releases** (najnowszy `DoBanera.apk`) albo **Actions** → ostatnie
-uruchomienie → artefakt.
+Najnowsza wersja: **[DoBanera.apk](https://github.com/dlg94/do-banera-apk/releases/latest/download/DoBanera.apk)**
+(zakładka **Releases**). Link jest też na stronie https://api-allegro.d4g.pl/start.
+
+## Aktualizacje
+
+Aplikacja co 12 h (przy uruchomieniu) sprawdza najnowsze wydanie w Releases. Gdy jest nowsze, pokazuje okienko
+„Nowa wersja aplikacji” z opisem zmian i przyciskiem **Pobierz**. Ręcznie: **Ustawienia → Sprawdź aktualizacje**.
+Nowa wersja = nowy tag `v*` (patrz niżej) – numer z tagu porównywany jest z wersją zainstalowanej aplikacji.
 
 ## Budowanie
 
