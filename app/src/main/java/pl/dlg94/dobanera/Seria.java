@@ -1,0 +1,508 @@
+package pl.dlg94.dobanera;
+
+import android.app.AlertDialog;
+import android.graphics.Color;
+import android.graphics.Typeface;
+import android.view.Gravity;
+import android.view.View;
+import android.view.ViewGroup;
+import android.widget.Button;
+import android.widget.FrameLayout;
+import android.widget.LinearLayout;
+import android.widget.TextView;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.util.ArrayList;
+import java.util.List;
+
+/**
+ * Seria (półautomat): zaznaczasz oferty z historii panelu, aplikacja po kolei otwiera czysty link oferty
+ * i podświetla „Udostępnij”. Ty klikasz „Udostępnij” → „Kopiuj”, aplikacja sama zapisuje nowy link
+ * Allegro Share w panelu (oferta liczy czas od nowa) i po kilku sekundach otwiera następną.
+ * Oferta zakończona → pytanie: „Wybierz inną” (zamiennik z Allegro) albo „Dalej”.
+ */
+final class Seria {
+
+    static final String OPT_DELAY = "seriaDelay";
+    static final int[] DELAYS = {3, 5, 8, 12};
+
+    enum St { OPEN, WAIT, ENDED, REPLACE, SAVING, SAVED, ERROR }
+
+    final MainActivity a;
+    final Nauka nauka;
+    final List<JSONObject> queue = new ArrayList<>();
+    int idx;
+    boolean active;
+    St st;
+    int renewed, replaced, skipped, ended;
+    String lastLink;
+    Runnable checkTimer, nextTimer, tick;
+
+    LinearLayout box;
+    TextView head, info;
+    Button b1, b2, b3;
+
+    Seria(MainActivity a, Nauka nauka) {
+        this.a = a;
+        this.nauka = nauka;
+    }
+
+    int delay() {
+        return a.prefs.getInt(OPT_DELAY, 5);
+    }
+
+    // ---------------------------------------------------------------- wybór ofert
+
+    void choose() {
+        if (active) {
+            show();
+            a.toast("Seria trwa – „Stop” kończy ją");
+            return;
+        }
+        a.toast("Pobieram oferty z panelu…");
+        new Thread(() -> {
+            JSONObject j = Api.offers();
+            a.h.post(() -> onOffers(j));
+        }).start();
+    }
+
+    void onOffers(JSONObject j) {
+        if (a.isFinishing()) return;
+        if (!j.optBoolean("ok")) {
+            a.toast(j.optString("error", "Nie udało się pobrać ofert"));
+            if (j.optInt("_code") == 401 || j.optInt("_code") == 302) {
+                a.panel.loadUrl(MainActivity.PANEL_URL);
+                a.showPanel();
+            }
+            return;
+        }
+        JSONArray arr = j.optJSONArray("offers");
+        if (arr == null || arr.length() == 0) {
+            a.toast("W panelu nie ma jeszcze ofert");
+            return;
+        }
+        int n = arr.length();
+        String[] items = new String[n];
+        boolean[] checked = new boolean[n];
+        List<JSONObject> list = new ArrayList<>();
+        for (int i = 0; i < n; i++) {
+            JSONObject o = arr.optJSONObject(i);
+            list.add(o);
+            String s = o.optString("status");
+            String dot = s.equals("aktywna") ? "🟢 " : s.equals("wygasła") ? "⚪ " : "⏸ ";
+            String price = o.optString("price");
+            items[i] = dot + o.optString("title") + (price.isEmpty() ? "" : "  ·  " + price);
+        }
+        AlertDialog d = new AlertDialog.Builder(a)
+                .setTitle("Seria – zaznacz oferty")
+                .setMultiChoiceItems(items, checked, (dlg, which, on) -> checked[which] = on)
+                .setPositiveButton("Start", null)
+                .setNeutralButton("Zaznacz wygasłe", null)
+                .setNegativeButton("Anuluj", null)
+                .create();
+        d.setOnShowListener(x -> {
+            d.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener(v -> {
+                for (int i = 0; i < n; i++) {
+                    boolean exp = !"aktywna".equals(list.get(i).optString("status"));
+                    checked[i] = exp;
+                    d.getListView().setItemChecked(i, exp);
+                }
+            });
+            d.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
+                List<JSONObject> sel = new ArrayList<>();
+                for (int i = 0; i < n; i++) if (checked[i]) sel.add(list.get(i));
+                if (sel.isEmpty()) {
+                    a.toast("Zaznacz co najmniej jedną ofertę");
+                    return;
+                }
+                d.dismiss();
+                start(sel);
+            });
+        });
+        d.show();
+    }
+
+    // ---------------------------------------------------------------- przebieg
+
+    void start(List<JSONObject> sel) {
+        queue.clear();
+        queue.addAll(sel);
+        idx = 0;
+        renewed = replaced = skipped = ended = 0;
+        active = true;
+        lastLink = null;
+        JSONObject e = new JSONObject();
+        Nauka.put(e, "ofert", sel.size());
+        nauka.event("seria_start", e);
+        open();
+    }
+
+    JSONObject cur() {
+        return queue.get(idx);
+    }
+
+    void open() {
+        cancelTimers();
+        st = St.OPEN;
+        JSONObject o = cur();
+        String url = MainActivity.stripQuery(o.optString("link"));
+        if (url.endsWith("#")) url = url.substring(0, url.length() - 1);
+        show();
+        setInfo("Otwieram ofertę…", Color.WHITE);
+        buttons("Pomiń", this::skip, "Stop", this::stop, null, null);
+        a.closePopup();
+        a.showAllegro();
+        a.allegro.loadUrl(url);
+        JSONObject e = new JSONObject();
+        Nauka.put(e, "id", o.optInt("id"));
+        Nauka.put(e, "url", Nauka.path(url));
+        nauka.event("seria_otwieram", e);
+        checkTimer = this::check; // strona nie skończyła się ładować – sprawdź i tak
+        a.h.postDelayed(checkTimer, 20000);
+    }
+
+    /** Wywoływane z onPageFinished karty Allegro. */
+    void onPageFinished(String url) {
+        if (!active) return;
+        if (st == St.OPEN) {
+            cancel(checkTimer);
+            checkTimer = this::check;
+            a.h.postDelayed(checkTimer, 1800); // niech strona dorysuje przyciski
+        } else if ((st == St.WAIT || st == St.REPLACE) && MainActivity.offerId(url) != null) {
+            a.h.postDelayed(this::highlight, 1500);
+        }
+    }
+
+    void check() {
+        if (!active || st != St.OPEN) return;
+        a.allegro.evaluateJavascript(JS_STATE, v -> {
+            if (!active || st != St.OPEN) return;
+            JSONObject r;
+            try {
+                r = new JSONObject(v);
+            } catch (Exception e) {
+                r = new JSONObject();
+            }
+            nauka.event("seria_stan", r);
+            if (r.optBoolean("ended")) onEnded(r.optString("why"));
+            else waitForShare();
+        });
+    }
+
+    void waitForShare() {
+        st = St.WAIT;
+        setInfo("Kliknij „Udostępnij” (pomarańczowa ramka) → „Kopiuj link”.\nResztę zrobię sam.", Color.WHITE);
+        buttons("Wygasła", () -> onEnded("zaznaczone ręcznie"), "Pomiń", this::skip, "Stop", this::stop);
+        highlight();
+    }
+
+    void highlight() {
+        a.allegro.evaluateJavascript(JS_HIGHLIGHT, v -> {
+            JSONObject r;
+            try {
+                r = new JSONObject(v);
+            } catch (Exception e) {
+                r = new JSONObject();
+            }
+            nauka.event("seria_udostepnij", r);
+            if (active && st == St.WAIT && !r.optBoolean("found")) {
+                setInfo("Nie widzę przycisku „Udostępnij” – poszukaj go przy zdjęciu albo tytule oferty, "
+                        + "potem „Kopiuj link”.", 0xFFFFD27A);
+            }
+        });
+    }
+
+    void onEnded(String why) {
+        cancelTimers();
+        st = St.ENDED;
+        ended++;
+        JSONObject e = new JSONObject();
+        Nauka.put(e, "id", cur().optInt("id"));
+        Nauka.put(e, "powod", why);
+        nauka.event("seria_wygasla", e);
+        setInfo("⚠ Ta oferta już nie działa (" + why + ").\n„Wybierz inną” – znajdź zamiennik na Allegro, "
+                + "„Dalej” – następna zaznaczona.", 0xFFFF8A80);
+        buttons("Wybierz inną", this::replace, "Dalej", this::next, "Stop", this::stop);
+    }
+
+    void replace() {
+        st = St.REPLACE;
+        setInfo("Wyszukaj na Allegro podobny produkt, otwórz ofertę i kliknij „Udostępnij” → „Kopiuj link”. "
+                + "Zastąpi wygasłą w banerze.", 0xFFFFD27A);
+        buttons("Dalej", this::next, "Stop", this::stop, null, null);
+        String t = cur().optString("title");
+        String q = t.length() > 60 ? t.substring(0, 60) : t;
+        a.allegro.loadUrl("https://allegro.pl/listing?string=" + android.net.Uri.encode(q));
+    }
+
+    /** Link z „Kopiuj” (schowek) albo z udostępnienia. Zwraca true, gdy seria go przejęła. */
+    boolean onLink(String link) {
+        if (!active) return false;
+        if (link.equals(lastLink)) return true;
+        if (st == St.WAIT) {
+            String want = MainActivity.offerId(cur().optString("link"));
+            String got = MainActivity.offerId(link);
+            if (got != null && want != null && !got.equals(want)) {
+                new AlertDialog.Builder(a)
+                        .setTitle("Inna oferta")
+                        .setMessage("Skopiowany link jest do innej oferty niż „" + shorten(cur().optString("title"))
+                                + "”.\nZamienić ofertę w banerze na tę nową?")
+                        .setPositiveButton("Zamień", (d, w) -> saveReplacement(link))
+                        .setNegativeButton("Anuluj", null)
+                        .show();
+                return true;
+            }
+            confirmShare(link, () -> save(link, null));
+            return true;
+        }
+        if (st == St.REPLACE) {
+            if (MainActivity.offerId(a.allegro.getUrl()) == null) {
+                a.toast("Otwórz najpierw ofertę, którą chcesz wstawić, i skopiuj jej link");
+                return true;
+            }
+            confirmShare(link, () -> saveReplacement(link));
+            return true;
+        }
+        if (st == St.ENDED) a.toast("Wybierz „Wybierz inną” albo „Dalej”");
+        return true;
+    }
+
+    void confirmShare(String link, Runnable go) {
+        if (link.contains("utm_medium=afiliacja")) {
+            go.run();
+            return;
+        }
+        new AlertDialog.Builder(a)
+                .setTitle("To nie jest link Allegro Share")
+                .setMessage("Ten link nie da punktów. Zapisać mimo to?\n\n" + shorten(link))
+                .setPositiveButton("Zapisz", (d, w) -> go.run())
+                .setNegativeButton("Anuluj", null)
+                .show();
+    }
+
+    void saveReplacement(String link) {
+        a.allegro.evaluateJavascript(MainActivity.JS_SCRAPE, v -> {
+            JSONObject o;
+            try {
+                o = new JSONObject(v);
+            } catch (Exception e) {
+                o = new JSONObject();
+            }
+            if (o.optString("title").isEmpty()) {
+                a.toast("Nie odczytałem tytułu oferty – otwórz stronę oferty i spróbuj ponownie");
+                return;
+            }
+            Nauka.put(o, "replace", true);
+            save(link, o);
+        });
+    }
+
+    void save(String link, JSONObject extra) {
+        cancelTimers();
+        st = St.SAVING;
+        lastLink = link;
+        setInfo("Zapisuję w panelu…", Color.WHITE);
+        buttons("Stop", this::stop, null, null, null, null);
+        int id = cur().optInt("id");
+        JSONObject body = extra == null ? new JSONObject() : extra;
+        Nauka.put(body, "link", link);
+        new Thread(() -> {
+            JSONObject r = Api.post("/api/app/odnow/" + id, body.toString());
+            a.h.post(() -> onSaved(r, extra != null));
+        }).start();
+    }
+
+    void onSaved(JSONObject r, boolean replacement) {
+        if (!active) return;
+        nauka.event("seria_zapis", r);
+        if (!r.optBoolean("ok")) {
+            lastLink = null; // pozwól spróbować ponownie tym samym linkiem
+            st = replacement ? St.REPLACE : St.WAIT;
+            setInfo("✖ " + r.optString("error", "Nie zapisano") + "\nSkopiuj link jeszcze raz albo pomiń.", 0xFFFF8A80);
+            buttons("Pomiń", this::skip, "Stop", this::stop, null, null);
+            return;
+        }
+        if (replacement) replaced++;
+        else renewed++;
+        st = St.SAVED;
+        boolean last = idx + 1 >= queue.size();
+        buttons(last ? "Koniec" : "Dalej teraz", this::next, "Stop", this::stop, null, null);
+        final int[] left = {delay()};
+        String done = replacement ? "✓ Zamieniono" : "✓ Odnowiono";
+        tick = new Runnable() {
+            @Override
+            public void run() {
+                if (!active || st != St.SAVED) return;
+                if (left[0] <= 0) {
+                    next();
+                    return;
+                }
+                setInfo(done + (last ? " – koniec serii za " : " – następna za ") + left[0] + " s", 0xFFB9F6CA);
+                left[0]--;
+                a.h.postDelayed(this, 1000);
+            }
+        };
+        tick.run();
+    }
+
+    void skip() {
+        skipped++;
+        next();
+    }
+
+    void next() {
+        cancelTimers();
+        if (!active) return;
+        idx++;
+        if (idx >= queue.size()) finish();
+        else open();
+    }
+
+    void stop() {
+        finish();
+    }
+
+    void finish() {
+        cancelTimers();
+        boolean was = active;
+        active = false;
+        hide();
+        if (!was) return;
+        JSONObject e = new JSONObject();
+        Nauka.put(e, "odnowione", renewed);
+        Nauka.put(e, "zamienione", replaced);
+        Nauka.put(e, "pominiete", skipped);
+        Nauka.put(e, "wygasle", ended);
+        nauka.event("seria_koniec", e);
+        new AlertDialog.Builder(a)
+                .setTitle("Seria zakończona")
+                .setMessage("Odnowione: " + renewed + "\nZamienione na inne: " + replaced
+                        + "\nPominięte: " + skipped + "\nWygasłe po drodze: " + ended)
+                .setPositiveButton("OK", null)
+                .setNeutralButton("Pokaż panel", (d, w) -> {
+                    a.panel.loadUrl(MainActivity.PANEL_URL);
+                    a.showPanel();
+                })
+                .show();
+    }
+
+    // ---------------------------------------------------------------- pasek serii
+
+    void show() {
+        if (box == null) build();
+        box.setVisibility(View.VISIBLE);
+        box.bringToFront();
+        JSONObject o = cur();
+        head.setText((idx + 1) + "/" + queue.size() + "  ·  " + o.optString("title"));
+    }
+
+    void hide() {
+        if (box != null) box.setVisibility(View.GONE);
+    }
+
+    void build() {
+        box = new LinearLayout(a);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setBackgroundColor(0xEE222222);
+        box.setPadding(a.dp(12), a.dp(8), a.dp(12), a.dp(6));
+        box.setClickable(true); // dotknięcia paska nie trafiają w stronę pod spodem
+        head = new TextView(a);
+        head.setTextColor(MainActivity.ORANGE);
+        head.setTypeface(Typeface.DEFAULT_BOLD);
+        head.setTextSize(14);
+        head.setSingleLine(true);
+        head.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        info = new TextView(a);
+        info.setTextSize(14);
+        info.setPadding(0, a.dp(4), 0, a.dp(4));
+        LinearLayout row = new LinearLayout(a);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.END);
+        b1 = smallButton();
+        b2 = smallButton();
+        b3 = smallButton();
+        row.addView(b1);
+        row.addView(b2);
+        row.addView(b3);
+        box.addView(head);
+        box.addView(info);
+        box.addView(row, new LinearLayout.LayoutParams(-1, ViewGroup.LayoutParams.WRAP_CONTENT));
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(-1, ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM);
+        a.content.addView(box, lp);
+    }
+
+    Button smallButton() {
+        Button b = a.barButton("");
+        b.setTextSize(14);
+        b.setTextColor(MainActivity.ORANGE);
+        b.setPadding(a.dp(12), 0, a.dp(12), 0);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, a.dp(40));
+        lp.leftMargin = a.dp(4);
+        b.setLayoutParams(lp);
+        return b;
+    }
+
+    void setInfo(String text, int color) {
+        if (info == null) return;
+        info.setText(text);
+        info.setTextColor(color);
+    }
+
+    void buttons(String t1, Runnable r1, String t2, Runnable r2, String t3, Runnable r3) {
+        setButton(b1, t1, r1);
+        setButton(b2, t2, r2);
+        setButton(b3, t3, r3);
+    }
+
+    static void setButton(Button b, String t, Runnable r) {
+        if (b == null) return;
+        if (t == null) {
+            b.setVisibility(View.GONE);
+            return;
+        }
+        b.setVisibility(View.VISIBLE);
+        b.setText(t);
+        b.setOnClickListener(v -> r.run());
+    }
+
+    void cancelTimers() {
+        cancel(checkTimer);
+        cancel(nextTimer);
+        cancel(tick);
+    }
+
+    void cancel(Runnable r) {
+        if (r != null) a.h.removeCallbacks(r);
+    }
+
+    static String shorten(String s) {
+        return s.length() > 70 ? s.substring(0, 67) + "…" : s;
+    }
+
+    // ---------------------------------------------------------------- JavaScript
+
+    /** Czy oferta się zakończyła: przekierowanie poza /oferta/ albo napis o zakończeniu. */
+    static final String JS_STATE =
+            "(function(){var p=location.pathname,t=((document.body&&document.body.innerText)||'').slice(0,30000).toLowerCase();" +
+            "var r={path:location.host+p,ended:false,why:''};" +
+            "if(!/\\/oferta\\//.test(p)&&!/\\/produkt\\//.test(p)){r.ended=true;r.why='Allegro przekierowało na inną stronę';return r}" +
+            "var m=t.match(/(oferta|sprzedaż|aukcja|ogłoszenie)[^.\\n]{0,30}(została zakończona|zakończona|zakończyła się|wygasła|jest nieaktywna|nie jest już dostępna|jest niedostępna)|ta oferta jest już niedostępna|ten przedmiot nie jest już dostępny|nie znaleźliśmy (tej )?oferty|produkt (jest )?(chwilowo )?niedostępny/);" +
+            "if(m){r.ended=true;r.why=m[0].slice(0,60)}" +
+            "r.buy=/kup teraz|dodaj do koszyka/.test(t);return r})()";
+
+    /** Podświetla przycisk „Udostępnij” (pomarańczowa, pulsująca ramka) i przewija do niego. */
+    static final String JS_HIGHLIGHT =
+            "(function(){var re=/udost[eę]pnij|share/i,c=[].slice.call(document.querySelectorAll('button,a,[role=button]'));" +
+            "function lbl(e){return (e.getAttribute('aria-label')||'')+' '+(e.getAttribute('title')||'')+' '+(e.getAttribute('data-role')||'')+' '+(e.textContent||'')}" +
+            "var f=c.filter(function(e){var r=e.getBoundingClientRect();return r.width>0&&r.height>0&&re.test(lbl(e))});" +
+            "var r={found:f.length>0,count:f.length};if(!f.length)return r;var e=f[0];" +
+            "if(!document.getElementById('__dbHl')){var st=document.createElement('style');st.id='__dbHl';" +
+            "st.textContent='@keyframes dbhl{0%,100%{box-shadow:0 0 0 3px #ff5a00}50%{box-shadow:0 0 0 7px rgba(255,90,0,.35)}}" +
+            ".__dbhl{outline:3px solid #ff5a00!important;animation:dbhl 1.2s infinite;border-radius:6px}';document.head.appendChild(st)}" +
+            "e.classList.add('__dbhl');e.scrollIntoView({block:'center',behavior:'smooth'});" +
+            "r.tag=e.tagName.toLowerCase();r.text=(e.textContent||'').trim().slice(0,60);r.aria=e.getAttribute('aria-label')||'';" +
+            "r.cls=String(e.getAttribute('class')||'').slice(0,160);return r})()";
+}

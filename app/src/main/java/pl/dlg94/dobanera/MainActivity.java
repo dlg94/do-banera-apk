@@ -87,6 +87,9 @@ public class MainActivity extends Activity {
     AlertDialog askDialog;
     /** Do kiedy (ms) wolno automatycznie kliknąć „Dodaj ofertę” w panelu. */
     long autoSubmitUntil;
+    /** Seria – półautomatyczne odnawianie zaznaczonych ofert; Nauka – logi kliknięć (Ustawienia). */
+    Nauka nauka;
+    Seria seria;
 
     static final String OPT_AUTO_SUBMIT = "autoSubmit";
     static final String OPT_ASK = "askOnCopy";
@@ -105,6 +108,8 @@ public class MainActivity extends Activity {
         super.onCreate(state);
         prefs = getSharedPreferences("app", MODE_PRIVATE);
         clipboard = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+        nauka = new Nauka(this);
+        seria = new Seria(this, nauka);
         buildUi();
 
         CookieManager.getInstance().setAcceptCookie(true);
@@ -171,6 +176,7 @@ public class MainActivity extends Activity {
             toast("W udostępnionym tekście nie ma linku do Allegro");
             return;
         }
+        if (seria.onLink(link)) return;
         h.postDelayed(() -> startAdd(link, false), 300);
     }
 
@@ -187,7 +193,8 @@ public class MainActivity extends Activity {
         b.setTextSize(13);
         b.setTextColor(Color.WHITE);
         b.setBackgroundColor(Color.TRANSPARENT);
-        b.setPadding(dp(10), 0, dp(10), 0);
+        b.setPadding(dp(6), 0, dp(6), 0);
+        b.setSingleLine(true);
         b.setMinWidth(0);
         b.setMinimumWidth(0);
         return b;
@@ -206,7 +213,10 @@ public class MainActivity extends Activity {
         tabAllegro = barButton("Allegro");
         tabShare = barButton("Share");
         tabPanel = barButton("Panel");
+        Button series = barButton("Seria");
+        series.setOnClickListener(v -> seria.choose());
         Button add = barButton("➕ Baner");
+        add.setPadding(dp(8), 0, dp(8), 0);
         GradientDrawable bg = new GradientDrawable();
         bg.setColor(ORANGE);
         bg.setCornerRadius(dp(18));
@@ -218,14 +228,15 @@ public class MainActivity extends Activity {
         bar.addView(tabAllegro, tabLp);
         bar.addView(tabShare, new LinearLayout.LayoutParams(0, dp(48), 1));
         bar.addView(tabPanel, new LinearLayout.LayoutParams(0, dp(48), 1));
+        bar.addView(series, new LinearLayout.LayoutParams(0, dp(48), 1));
         LinearLayout.LayoutParams addLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(36));
         addLp.setMargins(dp(4), 0, dp(4), 0);
         bar.addView(add, addLp);
-        bar.addView(reload, new LinearLayout.LayoutParams(dp(42), dp(48)));
+        bar.addView(reload, new LinearLayout.LayoutParams(dp(38), dp(48)));
         Button settings = barButton("⚙");
         settings.setTextSize(20);
         settings.setOnClickListener(v -> showSettings());
-        bar.addView(settings, new LinearLayout.LayoutParams(dp(42), dp(48)));
+        bar.addView(settings, new LinearLayout.LayoutParams(dp(38), dp(48)));
 
         progress = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
         progress.setMax(100);
@@ -360,6 +371,7 @@ public class MainActivity extends Activity {
                 h.post(() -> clipboard.setPrimaryClip(ClipData.newPlainText("link", text)));
             }
         }, "DoBaneraBridge");
+        nauka.attach(allegro);
 
         allegro.setWebChromeClient(progressClient(allegro));
         allegro.setWebViewClient(new WebViewClient() {
@@ -384,6 +396,8 @@ public class MainActivity extends Activity {
             public void onPageFinished(WebView view, String url) {
                 view.evaluateJavascript(JS_CLIPBOARD_HOOK, null);
                 markTabs(isShare(url));
+                nauka.onPage(view, url);
+                seria.onPageFinished(url);
                 if (pendingShareLink != null && offerId(url) != null) {
                     String link = pendingShareLink;
                     pendingShareLink = null;
@@ -562,6 +576,17 @@ public class MainActivity extends Activity {
 
     /** Sprawdza schowek; fromCopy = link skopiowano przed chwilą w karcie Allegro. */
     void checkClipboard(boolean fromCopy) {
+        if (seria != null && seria.active) {
+            // W serii liczy się tylko link skopiowany przed chwilą (nie stary ze schowka po powrocie).
+            if (fromCopy) {
+                String l = extractAllegroLink(readClipboard());
+                if (l != null) {
+                    markHandled(l);
+                    seria.onLink(l);
+                }
+            }
+            return;
+        }
         if (!hasWindowFocus() && !fromCopy) return;
         String link = extractAllegroLink(readClipboard());
         if (link == null || link.equals(prefs.getString("lastLink", null))) return;
@@ -697,6 +722,62 @@ public class MainActivity extends Activity {
                 "Gdy skopiujesz link w aplikacji Allegro i wrócisz tutaj, aplikacja go zauważy.");
         option(box, OPT_START_PANEL, false, "Startuj od karty Panel",
                 "Po uruchomieniu pokaż panel zamiast Allegro.");
+
+        // --- seria
+        Button delayBtn = new Button(this);
+        delayBtn.setAllCaps(false);
+        delayBtn.setText("Seria: przerwa między ofertami " + seria.delay() + " s");
+        delayBtn.setOnClickListener(v -> {
+            int cur = seria.delay(), nx = Seria.DELAYS[0];
+            for (int i = 0; i < Seria.DELAYS.length; i++) {
+                if (Seria.DELAYS[i] == cur) nx = Seria.DELAYS[(i + 1) % Seria.DELAYS.length];
+            }
+            prefs.edit().putInt(Seria.OPT_DELAY, nx).apply();
+            delayBtn.setText("Seria: przerwa między ofertami " + nx + " s");
+        });
+        LinearLayout.LayoutParams lpd = new LinearLayout.LayoutParams(-1, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lpd.topMargin = dp(8);
+        box.addView(delayBtn, lpd);
+
+        // --- tryb nauki
+        Switch learn = option(box, Nauka.OPT, false, "Tryb nauki (logi dla AI)",
+                "Zapisuje, gdzie klikasz na stronach Allegro w tej aplikacji: jaki to przycisk, jego napis "
+                        + "i mały wycinek ekranu z ikonką, plus przebieg serii. Bez wpisywanych tekstów, haseł "
+                        + "i stron logowania. Nic nie wychodzi z telefonu, dopóki nie klikniesz „Wyślij logi”.");
+        Button sendLogs = new Button(this);
+        sendLogs.setAllCaps(false);
+        Button clearLogs = new Button(this);
+        clearLogs.setAllCaps(false);
+        Runnable logLabel = () -> {
+            int n = nauka.count();
+            sendLogs.setText("Wyślij logi (" + n + " wpisów, " + (nauka.file.length() / 1024) + " KB)");
+            clearLogs.setText("Wyczyść logi");
+        };
+        logLabel.run();
+        learn.setOnCheckedChangeListener((b, on) -> {
+            prefs.edit().putBoolean(Nauka.OPT, on).apply();
+            if (on) {
+                allegro.evaluateJavascript(Nauka.JS_LEARN, null);
+                toast("Tryb nauki włączony – poklikaj normalnie na Allegro");
+            }
+        });
+        sendLogs.setOnClickListener(v -> {
+            nauka.send();
+            h.postDelayed(logLabel, 4000);
+        });
+        clearLogs.setOnClickListener(v -> new AlertDialog.Builder(this)
+                .setMessage("Usunąć zapisane logi z telefonu?")
+                .setPositiveButton("Usuń", (d, w) -> {
+                    nauka.clear();
+                    logLabel.run();
+                })
+                .setNegativeButton("Anuluj", null)
+                .show());
+        LinearLayout logRow = new LinearLayout(this);
+        logRow.setOrientation(LinearLayout.HORIZONTAL);
+        logRow.addView(sendLogs, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 2));
+        logRow.addView(clearLogs, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        box.addView(logRow, new LinearLayout.LayoutParams(-1, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         Button refresh = new Button(this);
         refresh.setAllCaps(false);

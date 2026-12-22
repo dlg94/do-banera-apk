@@ -18,6 +18,27 @@ kopiujesz link Allegro Share i jednym kliknięciem dodajesz ofertę do swojego b
 - Karta **Share** otwiera Moje Allegro → Allegro Share.
 - Przycisk **➕ Baner** na górze: bierze link ze schowka albo prosi o wklejenie.
 
+### Seria (półautomat, od 1.4.0)
+
+- **Seria** na górze → lista ofert z panelu (🟢 aktywna, ⚪ wygasła, ⏸ wstrzymana) → zaznaczasz kilka
+  („Zaznacz wygasłe” robi to jednym kliknięciem) → **Start**.
+- Aplikacja po kolei otwiera czysty link oferty (bez parametrów) i podświetla **Udostępnij**. Ty klikasz
+  „Udostępnij” → „Kopiuj link”, a aplikacja sama zapisuje nowy link Allegro Share w panelu (oferta liczy
+  czas od nowa) i po kilku sekundach (Ustawienia: 3/5/8/12 s) otwiera następną.
+- Oferta zakończona albo przekierowana → pasek pyta: **Wybierz inną** (wyszukiwanie po tytule; skopiowany
+  link nowej oferty zastępuje wygasłą – z nowym tytułem, ceną i zdjęciem) albo **Dalej**. Przycisk
+  **Wygasła** oznacza ofertę ręcznie.
+- Serwer: `GET /api/app/oferty`, `POST /api/app/odnow/<id>` (sesja panelu + nagłówek `X-Csrf`).
+
+### Tryb nauki (Ustawienia)
+
+- Wyłączony domyślnie. Gdy włączony, zapisuje na telefonie kliknięcia na stronach allegro.pl w karcie Allegro:
+  opis elementu i 4 przodków (tag, klasy, napis, aria-label, data-*), ramkę, kod SVG ikonki i mały wycinek
+  ekranu (PNG), plus przebieg serii (stan oferty, czy znaleziono „Udostępnij”, wynik zapisu).
+- Pomija pola formularzy, strony logowania, płatności i ustawień konta. Maks. 6 MB.
+- **Wyślij logi** → `POST /api/app/logi` → plik w `~/Desktop/allegro/logi-apki/` na serwerze (40 ostatnich
+  na konto). Po wysłaniu logi znikają z telefonu. Służą do nauczenia aplikacji pełnego automatu.
+
 ## Pobieranie
 
 Najnowsza wersja: **[DoBanera.apk](https://github.com/dlg94/do-banera-apk/releases/latest/download/DoBanera.apk)**
