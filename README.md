@@ -28,6 +28,9 @@ kopiujesz link Allegro Share i jednym kliknięciem dodajesz ofertę do swojego b
 - Oferta zakończona albo przekierowana → pasek nad stroną pyta: **Wybierz inną** (wyszukiwanie po tytule; skopiowany
   link nowej oferty zastępuje wygasłą – z nowym tytułem, ceną i zdjęciem) albo **Dalej**. Przycisk
   **Wygasła** oznacza ofertę ręcznie.
+- **Seria: klikaj sam** (Ustawienia, od 1.5.0, domyślnie wyłączone): aplikacja sama klika „Udostępnij”
+  i „Kopiuj link” (po `data-analytics-interaction-label`: `shareOffer`, `ModalShare_CopyClick`). Działa tylko,
+  gdy jest na ekranie. Staje z sygnałem przy wygasłej ofercie, braku przycisku, logowaniu lub captchy.
 - Serwer: `GET /api/app/oferty`, `POST /api/app/odnow/<id>` (sesja panelu + nagłówek `X-Csrf`).
 
 ### Tryb nauki (Ustawienia)

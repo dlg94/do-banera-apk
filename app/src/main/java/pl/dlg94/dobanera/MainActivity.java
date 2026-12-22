@@ -724,6 +724,10 @@ public class MainActivity extends Activity {
                 "Po uruchomieniu pokaż panel zamiast Allegro.");
 
         // --- seria
+        option(box, Seria.OPT_AUTO, false, "Seria: klikaj sam",
+                "Aplikacja sama klika „Udostępnij” i „Kopiuj link”. Trzymaj ją na ekranie. Staje i daje sygnał, gdy "
+                        + "oferta wygasła, brakuje przycisku albo Allegro chce logowania. Automatyczne klikanie może "
+                        + "być niezgodne z regulaminem Allegro – włączasz na własną odpowiedzialność.");
         Button delayBtn = new Button(this);
         delayBtn.setAllCaps(false);
         delayBtn.setText("Seria: przerwa między ofertami " + seria.delay() + " s");

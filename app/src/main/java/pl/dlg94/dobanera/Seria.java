@@ -3,9 +3,12 @@ package pl.dlg94.dobanera;
 import android.app.AlertDialog;
 import android.graphics.Color;
 import android.graphics.Typeface;
+import android.media.AudioManager;
+import android.media.ToneGenerator;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.WindowManager;
 import android.widget.ArrayAdapter;
 import android.widget.Button;
 import android.widget.LinearLayout;
@@ -27,6 +30,7 @@ import java.util.List;
 final class Seria {
 
     static final String OPT_DELAY = "seriaDelay";
+    static final String OPT_AUTO = "seriaAuto";
     static final int[] DELAYS = {3, 5, 8, 12};
 
     enum St { OPEN, WAIT, ENDED, REPLACE, SAVING, SAVED, ERROR }
@@ -39,7 +43,9 @@ final class Seria {
     St st;
     int renewed, replaced, skipped, ended;
     String lastLink;
-    Runnable checkTimer, nextTimer, tick;
+    Runnable checkTimer, nextTimer, tick, autoTimer;
+    /** Trwa automatyczne klikanie bieżącej oferty („Klikaj sam”). */
+    boolean autoBusy;
 
     LinearLayout box;
     TextView head, info;
@@ -156,8 +162,9 @@ final class Seria {
         idx = 0;
         renewed = replaced = skipped = ended = 0;
         active = true;
-        lastLink = null;
+        if (auto()) a.getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         JSONObject e = new JSONObject();
+        Nauka.put(e, "auto", auto());
         Nauka.put(e, "ofert", sel.size());
         nauka.event("seria_start", e);
         open();
@@ -170,6 +177,7 @@ final class Seria {
     void open() {
         cancelTimers();
         st = St.OPEN;
+        lastLink = null; // ta sama oferta może być w serii dwa razy – z identycznym linkiem
         JSONObject o = cur();
         String url = MainActivity.stripQuery(o.optString("link"));
         if (url.endsWith("#")) url = url.substring(0, url.length() - 1);
@@ -194,7 +202,7 @@ final class Seria {
             cancel(checkTimer);
             checkTimer = this::check;
             a.h.postDelayed(checkTimer, 1800); // niech strona dorysuje przyciski
-        } else if ((st == St.WAIT || st == St.REPLACE) && MainActivity.offerId(url) != null) {
+        } else if (!autoBusy && (st == St.WAIT || st == St.REPLACE) && MainActivity.offerId(url) != null) {
             a.h.postDelayed(this::highlight, 1500);
         }
     }
@@ -210,7 +218,8 @@ final class Seria {
                 r = new JSONObject();
             }
             nauka.event("seria_stan", r);
-            if (r.optBoolean("ended")) onEnded(r.optString("why"));
+            if (!r.optString("block").isEmpty()) onBlocked(r.optString("block"));
+            else if (r.optBoolean("ended")) onEnded(r.optString("why"));
             else waitForShare();
         });
     }
@@ -220,6 +229,90 @@ final class Seria {
         setInfo("Kliknij „Udostępnij” (pomarańczowa ramka) → „Kopiuj link”.", Color.WHITE);
         buttons("Wygasła", () -> onEnded("zaznaczone ręcznie"), "Pomiń", this::skip, "Stop", this::stop);
         highlight();
+        if (auto()) startAuto();
+    }
+
+    /** Logowanie albo captcha – to robi człowiek, seria czeka. */
+    void onBlocked(String what) {
+        cancelTimers();
+        st = St.WAIT;
+        setInfo("⚠ Allegro pokazuje: " + what + ". Zrób to sam na stronie, potem „Sprawdź ponownie”.", 0xFFFFD27A);
+        buttons("Sprawdź ponownie", this::open, "Pomiń", this::skip, "Stop", this::stop);
+        attention();
+    }
+
+    // ---------------------------------------------------------------- „Klikaj sam”
+
+    boolean auto() {
+        return a.prefs.getBoolean(OPT_AUTO, false);
+    }
+
+    /** Dźwięk, gdy automat staje i czeka na użytkownika. */
+    void attention() {
+        if (!auto()) return;
+        try {
+            ToneGenerator t = new ToneGenerator(AudioManager.STREAM_NOTIFICATION, 80);
+            t.startTone(ToneGenerator.TONE_PROP_BEEP2, 400);
+            a.h.postDelayed(t::release, 800);
+        } catch (RuntimeException ignored) {
+        }
+    }
+
+    void startAuto() {
+        autoBusy = true;
+        setInfo("Automat: zaraz kliknę „Udostępnij”…", Color.WHITE);
+        autoLater(() -> autoClick(JS_CLICK_SHARE, "udostepnij", 6, () -> {
+            setInfo("Automat: czekam na „Kopiuj link”…", Color.WHITE);
+            autoLater(() -> autoClick(JS_CLICK_COPY, "kopiuj", 12, () -> {
+                // Link przychodzi przez schowek → onLink() → save(), które kasuje ten licznik.
+                setInfo("Automat: odbieram link…", Color.WHITE);
+                autoLater(() -> autoFail("link nie trafił do schowka"), 6000);
+            }), 1500);
+        }), 1800);
+    }
+
+    /** Następny krok automatu; czeka, dopóki aplikacja i karta Allegro nie są na ekranie. */
+    void autoLater(Runnable step, long ms) {
+        cancel(autoTimer);
+        autoTimer = () -> {
+            if (!active || !autoBusy || st != St.WAIT) return;
+            if (a.popup != null) autoFail("Allegro otworzyło dodatkowe okno");
+            else if (!a.hasWindowFocus() || a.onPanel) autoLater(step, 1000);
+            else step.run();
+        };
+        a.h.postDelayed(autoTimer, ms);
+    }
+
+    void autoClick(String js, String name, int tries, Runnable then) {
+        if (MainActivity.offerId(a.allegro.getUrl()) == null) {
+            autoBusy = false;
+            onBlocked("inną stronę niż oferta (np. logowanie)");
+            return;
+        }
+        a.allegro.evaluateJavascript(js, v -> {
+            if (!active || !autoBusy || st != St.WAIT) return;
+            if ("ok".equals(MainActivity.jsString(v))) {
+                JSONObject e = new JSONObject();
+                Nauka.put(e, "krok", name);
+                nauka.event("seria_auto", e);
+                then.run();
+            } else if (tries > 1) {
+                autoLater(() -> autoClick(js, name, tries - 1, then), 800);
+            } else {
+                autoFail(name.equals("kopiuj") ? "nie widzę „Kopiuj link”" : "nie widzę „Udostępnij”");
+            }
+        });
+    }
+
+    /** Automat nie dał rady – ta oferta przechodzi w tryb ręczny. */
+    void autoFail(String why) {
+        cancel(autoTimer);
+        autoBusy = false;
+        JSONObject e = new JSONObject();
+        Nauka.put(e, "blad", why);
+        nauka.event("seria_auto", e);
+        setInfo("⚠ Automat stanął: " + why + ".\nKliknij sam „Udostępnij” → „Kopiuj link” albo „Pomiń”.", 0xFFFFD27A);
+        attention();
     }
 
     void highlight() {
@@ -231,7 +324,7 @@ final class Seria {
                 r = new JSONObject();
             }
             nauka.event("seria_udostepnij", r);
-            if (active && st == St.WAIT && !r.optBoolean("found")) {
+            if (active && !autoBusy && st == St.WAIT && !r.optBoolean("found")) {
                 setInfo("Nie widzę przycisku „Udostępnij” – poszukaj go przy zdjęciu albo tytule oferty, "
                         + "potem „Kopiuj link”.", 0xFFFFD27A);
             }
@@ -248,6 +341,7 @@ final class Seria {
         nauka.event("seria_wygasla", e);
         setInfo("⚠ Ta oferta już nie działa (" + why + ").\n„Wybierz inną” – znajdź zamiennik na Allegro, "
                 + "„Dalej” – następna zaznaczona.", 0xFFFF8A80);
+        attention();
         buttons("Wybierz inną", this::replace, "Dalej", this::next, "Stop", this::stop);
     }
 
@@ -346,6 +440,7 @@ final class Seria {
             st = replacement ? St.REPLACE : St.WAIT;
             setInfo("✖ " + r.optString("error", "Nie zapisano") + "\nSkopiuj link jeszcze raz albo pomiń.", 0xFFFF8A80);
             buttons("Pomiń", this::skip, "Stop", this::stop, null, null);
+            attention();
             return;
         }
         if (replacement) replaced++;
@@ -392,6 +487,7 @@ final class Seria {
         cancelTimers();
         boolean was = active;
         active = false;
+        a.getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         hide();
         if (!was) return;
         JSONObject e = new JSONObject();
@@ -495,6 +591,8 @@ final class Seria {
         cancel(checkTimer);
         cancel(nextTimer);
         cancel(tick);
+        cancel(autoTimer);
+        autoBusy = false;
     }
 
     void cancel(Runnable r) {
@@ -510,11 +608,27 @@ final class Seria {
     /** Czy oferta się zakończyła: przekierowanie poza /oferta/ albo napis o zakończeniu. */
     static final String JS_STATE =
             "(function(){var p=location.pathname,t=((document.body&&document.body.innerText)||'').slice(0,30000).toLowerCase();" +
-            "var r={path:location.host+p,ended:false,why:''};" +
+            "var r={path:location.host+p,ended:false,why:'',block:''};" +
+            "if(/login|logowanie/i.test(p)){r.block='logowanie';return r}" +
+            "if(!document.querySelector('[data-analytics-interaction-label=shareOffer]')&&" +
+            "([].some.call(document.querySelectorAll('iframe[src*=captcha]'),function(f){return f.getBoundingClientRect().height>50})" +
+            "||/potwierdź, że (nie )?jesteś|nie jesteś robotem/.test(t))){r.block='sprawdzenie, czy jesteś człowiekiem';return r}" +
             "if(!/\\/oferta\\//.test(p)&&!/\\/produkt\\//.test(p)){r.ended=true;r.why='Allegro przekierowało na inną stronę';return r}" +
             "var m=t.match(/(oferta|sprzedaż|aukcja|ogłoszenie)[^.\\n]{0,30}(została zakończona|zakończona|zakończyła się|wygasła|jest nieaktywna|nie jest już dostępna|jest niedostępna)|ta oferta jest już niedostępna|ten przedmiot nie jest już dostępny|nie znaleźliśmy (tej )?oferty|produkt (jest )?(chwilowo )?niedostępny/);" +
             "if(m){r.ended=true;r.why=m[0].slice(0,60)}" +
             "r.buy=/kup teraz|dodaj do koszyka/.test(t);return r})()";
+
+    /** Oznaczenia przycisków z logów trybu nauki (22.12.2026); napis jako zapas. */
+    static final String JS_CLICK_SHARE = clickJs("shareOffer", "udostępnij");
+    static final String JS_CLICK_COPY = clickJs("ModalShare_CopyClick", "kopiuj link");
+
+    static String clickJs(String label, String text) {
+        return "(function(){function vis(e){var r=e.getBoundingClientRect();return r.width>0&&r.height>0&&!e.disabled}" +
+                "var c=[].slice.call(document.querySelectorAll('[data-analytics-interaction-label=" + label + "]')).filter(vis);" +
+                "if(!c.length)c=[].slice.call(document.querySelectorAll('button,[role=button]')).filter(function(e){" +
+                "return vis(e)&&(e.getAttribute('aria-label')||e.textContent||'').trim().toLowerCase()==='" + text + "'});" +
+                "if(!c.length)return 'brak';c[0].click();return 'ok'})()";
+    }
 
     /** Podświetla przycisk „Udostępnij” (pomarańczowa, pulsująca ramka) i przewija do niego. */
     static final String JS_HIGHLIGHT =
