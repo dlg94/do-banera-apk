@@ -6,9 +6,10 @@ import android.graphics.Typeface;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
+import android.widget.ArrayAdapter;
 import android.widget.Button;
-import android.widget.FrameLayout;
 import android.widget.LinearLayout;
+import android.widget.ListView;
 import android.widget.TextView;
 
 import org.json.JSONArray;
@@ -95,33 +96,56 @@ final class Seria {
             String price = o.optString("price");
             items[i] = dot + o.optString("title") + (price.isEmpty() ? "" : "  ·  " + price);
         }
+        ListView lv = new ListView(a);
+        lv.setChoiceMode(ListView.CHOICE_MODE_MULTIPLE);
+        lv.setAdapter(new ArrayAdapter<>(a, android.R.layout.select_dialog_multichoice, items));
+        lv.setOnItemClickListener((p, v, i, id) -> checked[i] = lv.isItemChecked(i));
+
+        // Własne przyciski: systemowe okno układa je jeden pod drugim, gdy brakuje miejsca.
+        Button expired = dialogButton("Zaznacz wygasłe");
+        Button cancel = dialogButton("Anuluj");
+        Button start = dialogButton("Start");
+        LinearLayout row = new LinearLayout(a);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.addView(cancel, new LinearLayout.LayoutParams(0, a.dp(48), 1));
+        row.addView(start, new LinearLayout.LayoutParams(0, a.dp(48), 1));
+        LinearLayout view = new LinearLayout(a);
+        view.setOrientation(LinearLayout.VERTICAL);
+        view.setPadding(a.dp(8), a.dp(8), a.dp(8), a.dp(4));
+        view.addView(expired, new LinearLayout.LayoutParams(-1, a.dp(44)));
+        view.addView(lv, new LinearLayout.LayoutParams(-1, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        view.addView(row, new LinearLayout.LayoutParams(-1, a.dp(48)));
+
         AlertDialog d = new AlertDialog.Builder(a)
                 .setTitle("Seria – zaznacz oferty")
-                .setMultiChoiceItems(items, checked, (dlg, which, on) -> checked[which] = on)
-                .setPositiveButton("Start", null)
-                .setNeutralButton("Zaznacz wygasłe", null)
-                .setNegativeButton("Anuluj", null)
+                .setView(view)
                 .create();
-        d.setOnShowListener(x -> {
-            d.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener(v -> {
-                for (int i = 0; i < n; i++) {
-                    boolean exp = !"aktywna".equals(list.get(i).optString("status"));
-                    checked[i] = exp;
-                    d.getListView().setItemChecked(i, exp);
-                }
-            });
-            d.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
-                List<JSONObject> sel = new ArrayList<>();
-                for (int i = 0; i < n; i++) if (checked[i]) sel.add(list.get(i));
-                if (sel.isEmpty()) {
-                    a.toast("Zaznacz co najmniej jedną ofertę");
-                    return;
-                }
-                d.dismiss();
-                start(sel);
-            });
+        expired.setOnClickListener(v -> {
+            for (int i = 0; i < n; i++) {
+                checked[i] = "wygasła".equals(list.get(i).optString("status"));
+                lv.setItemChecked(i, checked[i]);
+            }
+        });
+        cancel.setOnClickListener(v -> d.dismiss());
+        start.setOnClickListener(v -> {
+            List<JSONObject> sel = new ArrayList<>();
+            for (int i = 0; i < n; i++) if (checked[i]) sel.add(list.get(i));
+            if (sel.isEmpty()) {
+                a.toast("Zaznacz co najmniej jedną ofertę");
+                return;
+            }
+            d.dismiss();
+            start(sel);
         });
         d.show();
+    }
+
+    Button dialogButton(String text) {
+        Button b = a.barButton(text);
+        b.setTextColor(MainActivity.ORANGE);
+        b.setTextSize(15);
+        b.setTypeface(Typeface.DEFAULT_BOLD);
+        return b;
     }
 
     // ---------------------------------------------------------------- przebieg
@@ -193,7 +217,7 @@ final class Seria {
 
     void waitForShare() {
         st = St.WAIT;
-        setInfo("Kliknij „Udostępnij” (pomarańczowa ramka) → „Kopiuj link”.\nResztę zrobię sam.", Color.WHITE);
+        setInfo("Kliknij „Udostępnij” (pomarańczowa ramka) → „Kopiuj link”.", Color.WHITE);
         buttons("Wygasła", () -> onEnded("zaznaczone ręcznie"), "Pomiń", this::skip, "Stop", this::stop);
         highlight();
     }
@@ -393,7 +417,6 @@ final class Seria {
     void show() {
         if (box == null) build();
         box.setVisibility(View.VISIBLE);
-        box.bringToFront();
         JSONObject o = cur();
         head.setText((idx + 1) + "/" + queue.size() + "  ·  " + o.optString("title"));
     }
@@ -405,9 +428,8 @@ final class Seria {
     void build() {
         box = new LinearLayout(a);
         box.setOrientation(LinearLayout.VERTICAL);
-        box.setBackgroundColor(0xEE222222);
+        box.setBackgroundColor(0xFF222222);
         box.setPadding(a.dp(12), a.dp(8), a.dp(12), a.dp(6));
-        box.setClickable(true); // dotknięcia paska nie trafiają w stronę pod spodem
         head = new TextView(a);
         head.setTextColor(MainActivity.ORANGE);
         head.setTypeface(Typeface.DEFAULT_BOLD);
@@ -429,9 +451,10 @@ final class Seria {
         box.addView(head);
         box.addView(info);
         box.addView(row, new LinearLayout.LayoutParams(-1, ViewGroup.LayoutParams.WRAP_CONTENT));
-        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(-1, ViewGroup.LayoutParams.WRAP_CONTENT,
-                Gravity.BOTTOM);
-        a.content.addView(box, lp);
+        // Nad stroną, a nie na niej – menu „Udostępnij” → „Kopiuj link” wysuwa się od dołu.
+        LinearLayout root = (LinearLayout) a.content.getParent();
+        root.addView(box, root.indexOfChild(a.content),
+                new LinearLayout.LayoutParams(-1, ViewGroup.LayoutParams.WRAP_CONTENT));
     }
 
     Button smallButton() {

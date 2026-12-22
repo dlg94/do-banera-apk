@@ -25,7 +25,7 @@ kopiujesz link Allegro Share i jednym kliknięciem dodajesz ofertę do swojego b
 - Aplikacja po kolei otwiera czysty link oferty (bez parametrów) i podświetla **Udostępnij**. Ty klikasz
   „Udostępnij” → „Kopiuj link”, a aplikacja sama zapisuje nowy link Allegro Share w panelu (oferta liczy
   czas od nowa) i po kilku sekundach (Ustawienia: 3/5/8/12 s) otwiera następną.
-- Oferta zakończona albo przekierowana → pasek pyta: **Wybierz inną** (wyszukiwanie po tytule; skopiowany
+- Oferta zakończona albo przekierowana → pasek nad stroną pyta: **Wybierz inną** (wyszukiwanie po tytule; skopiowany
   link nowej oferty zastępuje wygasłą – z nowym tytułem, ceną i zdjęciem) albo **Dalej**. Przycisk
   **Wygasła** oznacza ofertę ręcznie.
 - Serwer: `GET /api/app/oferty`, `POST /api/app/odnow/<id>` (sesja panelu + nagłówek `X-Csrf`).
