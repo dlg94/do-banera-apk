@@ -32,6 +32,8 @@ final class Seria {
     static final String OPT_DELAY = "seriaDelay";
     static final String OPT_AUTO = "seriaAuto";
     static final int[] DELAYS = {3, 5, 8, 12};
+    /** Ile czekać przed odświeżeniem strony, na której nie ma „Udostępnij” albo „Kopiuj link”. */
+    static final int RELOAD_WAIT_MS = 5000;
 
     enum St { OPEN, WAIT, ENDED, REPLACE, SAVING, SAVED, ERROR }
 
@@ -46,6 +48,10 @@ final class Seria {
     Runnable checkTimer, nextTimer, tick, autoTimer;
     /** Trwa automatyczne klikanie bieżącej oferty („Klikaj sam”). */
     boolean autoBusy;
+    /** Strona bieżącej oferty była już raz odświeżona, bo brakowało „Udostępnij” albo „Kopiuj link”. */
+    boolean reloaded;
+    /** Zaplanowane odświeżenie (null = nic nie czeka). */
+    Runnable reloadTimer;
 
     LinearLayout box;
     TextView head, info;
@@ -177,6 +183,7 @@ final class Seria {
     void open() {
         cancelTimers();
         st = St.OPEN;
+        reloaded = false;
         lastLink = null; // ta sama oferta może być w serii dwa razy – z identycznym linkiem
         JSONObject o = cur();
         String url = MainActivity.stripQuery(o.optString("link"));
@@ -235,6 +242,7 @@ final class Seria {
     /** Logowanie albo captcha – to robi człowiek, seria czeka. */
     void onBlocked(String what) {
         cancelTimers();
+        reloaded = true; // nie odświeżaj strony w trakcie logowania ani captchy
         st = St.WAIT;
         setInfo("⚠ Allegro pokazuje: " + what + ". Zrób to sam na stronie, potem „Sprawdź ponownie”.", 0xFFFFD27A);
         buttons("Sprawdź ponownie", this::open, "Pomiń", this::skip, "Stop", this::stop);
@@ -261,14 +269,33 @@ final class Seria {
     void startAuto() {
         autoBusy = true;
         setInfo("Automat: zaraz kliknę „Udostępnij”…", Color.WHITE);
-        autoLater(() -> autoClick(JS_CLICK_SHARE, "udostepnij", 6, () -> {
+        autoLater(() -> {
+            if (!reloaded) {
+                autoShare();
+                return;
+            }
+            // Po odświeżeniu okno z „Kopiuj link” bywa już otwarte – wtedy nie klikaj „Udostępnij” drugi raz.
+            a.allegro.evaluateJavascript(JS_HAS_COPY, v -> {
+                if (!active || !autoBusy || st != St.WAIT) return;
+                if ("ok".equals(MainActivity.jsString(v))) autoCopy();
+                else autoShare();
+            });
+        }, 1800);
+    }
+
+    void autoShare() {
+        autoClick(JS_CLICK_SHARE, "udostepnij", 6, () -> {
             setInfo("Automat: czekam na „Kopiuj link”…", Color.WHITE);
-            autoLater(() -> autoClick(JS_CLICK_COPY, "kopiuj", 12, () -> {
-                // Link przychodzi przez schowek → onLink() → save(), które kasuje ten licznik.
-                setInfo("Automat: odbieram link…", Color.WHITE);
-                autoLater(() -> autoFail("link nie trafił do schowka"), 6000);
-            }), 1500);
-        }), 1800);
+            autoLater(this::autoCopy, 1500);
+        });
+    }
+
+    void autoCopy() {
+        autoClick(JS_CLICK_COPY, "kopiuj", 12, () -> {
+            // Link przychodzi przez schowek → onLink() → save(), które kasuje ten licznik.
+            setInfo("Automat: odbieram link…", Color.WHITE);
+            autoLater(() -> autoFail("link nie trafił do schowka"), 6000);
+        });
     }
 
     /** Następny krok automatu; czeka, dopóki aplikacja i karta Allegro nie są na ekranie. */
@@ -298,7 +325,7 @@ final class Seria {
                 then.run();
             } else if (tries > 1) {
                 autoLater(() -> autoClick(js, name, tries - 1, then), 800);
-            } else {
+            } else if (!reloadOnce(name.equals("kopiuj"))) {
                 autoFail(name.equals("kopiuj") ? "nie widzę „Kopiuj link”" : "nie widzę „Udostępnij”");
             }
         });
@@ -315,6 +342,59 @@ final class Seria {
         attention();
     }
 
+    /**
+     * Brak „Udostępnij” (albo „Kopiuj link”, gdy copy): poczekaj 5 s i odśwież stronę – raz na ofertę.
+     * Zwraca false, gdy ta oferta była już odświeżana albo na ekranie nie ma strony oferty.
+     */
+    boolean reloadOnce(boolean copy) {
+        if (reloaded || MainActivity.offerId(a.allegro.getUrl()) == null) return false;
+        reloaded = true;
+        setInfo("Nie widzę „" + (copy ? "Kopiuj link" : "Udostępnij") + "” – za 5 s odświeżę stronę…", 0xFFFFD27A);
+        scheduleReload(RELOAD_WAIT_MS, copy);
+        return true;
+    }
+
+    void scheduleReload(long ms, boolean copy) {
+        cancel(reloadTimer);
+        reloadTimer = () -> {
+            if (!active || st != St.WAIT) return;
+            // Otwarte okno, panel albo inna aplikacja na wierzchu – nie odświeżaj pod spodem.
+            if (a.popup != null || !a.hasWindowFocus() || a.onPanel) {
+                scheduleReload(1000, copy);
+                return;
+            }
+            a.allegro.evaluateJavascript("[" + (copy ? JS_HAS_COPY : JS_HAS_SHARE) + "," + JS_STATE + ".block]", v -> {
+                if (!active || st != St.WAIT || reloadTimer == null) return;
+                JSONArray r;
+                try {
+                    r = new JSONArray(v);
+                } catch (Exception ex) {
+                    r = new JSONArray();
+                }
+                if (!r.optString(1).isEmpty()) {
+                    onBlocked(r.optString(1));
+                    return;
+                }
+                boolean found = "ok".equals(r.optString(0));
+                JSONObject e = new JSONObject();
+                Nauka.put(e, "brak", copy ? "kopiuj" : "udostepnij");
+                Nauka.put(e, "pojawil_sie", found);
+                nauka.event("seria_odswiez", e);
+                cancelTimers();
+                if (found) { // przycisk dorysował się w trakcie czekania
+                    waitForShare();
+                    return;
+                }
+                st = St.OPEN; // po załadowaniu check() sprawdzi ofertę od nowa
+                setInfo("Odświeżam stronę…", Color.WHITE);
+                a.allegro.reload();
+                checkTimer = this::check;
+                a.h.postDelayed(checkTimer, 20000);
+            });
+        };
+        a.h.postDelayed(reloadTimer, ms);
+    }
+
     void highlight() {
         a.allegro.evaluateJavascript(JS_HIGHLIGHT, v -> {
             JSONObject r;
@@ -324,7 +404,8 @@ final class Seria {
                 r = new JSONObject();
             }
             nauka.event("seria_udostepnij", r);
-            if (active && !autoBusy && st == St.WAIT && !r.optBoolean("found")) {
+            if (active && !autoBusy && reloadTimer == null && st == St.WAIT && !r.optBoolean("found")
+                    && !reloadOnce(false)) {
                 setInfo("Nie widzę przycisku „Udostępnij” – poszukaj go przy zdjęciu albo tytule oferty, "
                         + "potem „Kopiuj link”.", 0xFFFFD27A);
             }
@@ -592,6 +673,8 @@ final class Seria {
         cancel(nextTimer);
         cancel(tick);
         cancel(autoTimer);
+        cancel(reloadTimer);
+        reloadTimer = null;
         autoBusy = false;
     }
 
@@ -621,6 +704,9 @@ final class Seria {
     /** Oznaczenia przycisków z logów trybu nauki (22.12.2026); napis jako zapas. */
     static final String JS_CLICK_SHARE = clickJs("shareOffer", "udostępnij");
     static final String JS_CLICK_COPY = clickJs("ModalShare_CopyClick", "kopiuj link");
+
+    static final String JS_HAS_SHARE = JS_CLICK_SHARE.replace("c[0].click();", "");
+    static final String JS_HAS_COPY = JS_CLICK_COPY.replace("c[0].click();", "");
 
     static String clickJs(String label, String text) {
         return "(function(){function vis(e){var r=e.getBoundingClientRect();return r.width>0&&r.height>0&&!e.disabled}" +
