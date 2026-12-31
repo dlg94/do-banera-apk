@@ -9,6 +9,7 @@ import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowManager;
+import android.webkit.WebView;
 import android.widget.ArrayAdapter;
 import android.widget.Button;
 import android.widget.LinearLayout;
@@ -20,6 +21,7 @@ import org.json.JSONObject;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.function.Consumer;
 
 /**
  * Seria (półautomat): zaznaczasz oferty z historii panelu, aplikacja po kolei otwiera czysty link oferty
@@ -52,6 +54,17 @@ final class Seria {
     boolean reloaded;
     /** Zaplanowane odświeżenie (null = nic nie czeka). */
     Runnable reloadTimer;
+    /** Link Allegro ze schowka z chwili, gdy oferta okazała się wygasła – „Dalej” reaguje tylko na nowszy. */
+    String clipAtEnd;
+    /** Skopiowany zamiennik odczytany ze strony (tytuł, cena, zdjęcie) i jego link. */
+    String foundLink;
+    JSONObject found;
+    /** Link, którego użytkownik nie chciał dodać – nie pytaj o niego drugi raz. */
+    String declined;
+    /** Trwa odczyt danych zamiennika ze strony. */
+    boolean scraping;
+    int scrapeNo;
+    AlertDialog proposal;
 
     LinearLayout box;
     TextView head, info;
@@ -416,21 +429,25 @@ final class Seria {
         cancelTimers();
         st = St.ENDED;
         ended++;
+        clipAtEnd = MainActivity.extractAllegroLink(a.readClipboard());
+        foundLink = null;
+        found = null;
+        declined = null;
         JSONObject e = new JSONObject();
         Nauka.put(e, "id", cur().optInt("id"));
         Nauka.put(e, "powod", why);
         nauka.event("seria_wygasla", e);
-        setInfo("⚠ Ta oferta już nie działa (" + why + ").\n„Wybierz inną” – znajdź zamiennik na Allegro, "
-                + "„Dalej” – następna zaznaczona.", 0xFFFF8A80);
+        setInfo("⚠ Ta oferta już nie działa (" + why + ").\nOtwórz inną ofertę („Wybierz inną” = wyszukaj podobne) i skopiuj jej link – "
+                + "zaproponuję zamianę. „Dalej” – następna zaznaczona.", 0xFFFF8A80);
         attention();
-        buttons("Wybierz inną", this::replace, "Dalej", this::next, "Stop", this::stop);
+        buttons("Wybierz inną", this::replace, "Dalej", this::leave, "Stop", this::stop);
     }
 
     void replace() {
         st = St.REPLACE;
         setInfo("Wyszukaj na Allegro podobny produkt, otwórz ofertę i kliknij „Udostępnij” → „Kopiuj link”. "
                 + "Zastąpi wygasłą w banerze.", 0xFFFFD27A);
-        buttons("Dalej", this::next, "Stop", this::stop, null, null);
+        buttons("Dalej", this::leave, "Stop", this::stop, null, null);
         String t = cur().optString("title");
         String q = t.length() > 60 ? t.substring(0, 60) : t;
         a.allegro.loadUrl("https://allegro.pl/listing?string=" + android.net.Uri.encode(q));
@@ -457,19 +474,127 @@ final class Seria {
             return true;
         }
         if (st == St.REPLACE) {
-            if (MainActivity.offerId(a.allegro.getUrl()) == null) {
+            if (!isOfferPage(page().getUrl())) {
                 a.toast("Otwórz najpierw ofertę, którą chcesz wstawić, i skopiuj jej link");
                 return true;
             }
             confirmShare(link, () -> saveReplacement(link));
             return true;
         }
-        if (st == St.ENDED) a.toast("Wybierz „Wybierz inną” albo „Dalej”");
+        if (st == St.ENDED) propose(link, false);
         return true;
     }
 
+    /** Strona, z której skopiowano link: dodatkowe okno, jeśli jest otwarte, albo karta Allegro. */
+    WebView page() {
+        return a.popup != null ? a.popup : a.allegro;
+    }
+
+    /** Strona oferty albo produktu (/produkt/…) – z obu da się skopiować link oferty. */
+    static boolean isOfferPage(String url) {
+        return url != null && (MainActivity.offerId(url) != null || url.contains("allegro.pl/produkt/"));
+    }
+
+    /** „Dalej” przy wygasłej ofercie: jeśli skopiowano link zamiennika, najpierw zapytaj, czy go wstawić. */
+    void leave() {
+        if (scraping) return; // zamiennik właśnie się odczytuje – za chwilę pytanie albo zapis
+        String link = MainActivity.extractAllegroLink(a.readClipboard());
+        if (link == null || link.equals(clipAtEnd) || link.equals(declined) || sameOffer(link)) {
+            next();
+            return;
+        }
+        propose(link, true);
+    }
+
+    boolean sameOffer(String link) {
+        String id = MainActivity.offerId(link);
+        return id != null && id.equals(MainActivity.offerId(cur().optString("link")));
+    }
+
+    /** Wygasła oferta + skopiowany link innej: pokaż, co to jest, i zaproponuj wstawienie w jej miejsce. */
+    void propose(String link, boolean leaving) {
+        if (scraping || (proposal != null && proposal.isShowing())) return;
+        if (sameOffer(link)) {
+            a.toast("To link do tej samej, wygasłej oferty – otwórz inną");
+            return;
+        }
+        if (link.equals(foundLink) && found != null) {
+            askReplace(link, found, leaving);
+            return;
+        }
+        scrape(o -> {
+            if (o.optString("title").isEmpty()) {
+                declined = link; // następne „Dalej” ma po prostu przejść dalej
+                setInfo("⚠ Nie odczytałem oferty ze skopiowanego linku. Otwórz ją i skopiuj link jeszcze raz "
+                        + "albo „Dalej” – bez zamiany.", 0xFFFFD27A);
+                return;
+            }
+            foundLink = link;
+            found = o;
+            askReplace(link, o, leaving);
+        });
+    }
+
+    void askReplace(String link, JSONObject o, boolean leaving) {
+        String price = o.optString("price");
+        String msg = "Wygasła:\n" + shorten(cur().optString("title"))
+                + "\n\nNowa:\n" + shorten(o.optString("title")) + (price.isEmpty() ? "" : "\n" + price)
+                + (isShare(link) ? "" : "\n\n⚠ To nie jest link Allegro Share – nie da punktów.");
+        proposal = new AlertDialog.Builder(a)
+                .setTitle("Wstawić tę ofertę do banera?")
+                .setMessage(msg)
+                .setPositiveButton("Zamień", (d, w) -> {
+                    logProposal("zamien", leaving);
+                    Nauka.put(o, "replace", true);
+                    save(link, o);
+                })
+                .setNegativeButton(leaving ? "Nie, dalej" : "Nie", (d, w) -> {
+                    logProposal("nie", leaving);
+                    declined = link;
+                    if (leaving) next();
+                })
+                .create();
+        // Szybkie stuknięcie w „Dalej” tuż po „Kopiuj link” nie może zamknąć pytania.
+        proposal.setCanceledOnTouchOutside(false);
+        proposal.show();
+    }
+
+    void logProposal(String answer, boolean leaving) {
+        JSONObject e = new JSONObject();
+        Nauka.put(e, "odpowiedz", answer);
+        Nauka.put(e, "po_dalej", leaving);
+        nauka.event("seria_propozycja", e);
+    }
+
+    /** Tytuł, cena i zdjęcie z otwartej strony; wynik przepada, gdy seria poszła w tym czasie dalej. */
+    void scrape(Consumer<JSONObject> then) {
+        int no = ++scrapeNo, at = idx;
+        St was = st;
+        scraping = true;
+        Consumer<JSONObject> done = o -> {
+            if (no != scrapeNo || !scraping) return;
+            scraping = false;
+            if (active && idx == at && st == was) then.accept(o);
+        };
+        page().evaluateJavascript(MainActivity.JS_SCRAPE, v -> {
+            JSONObject o;
+            try {
+                o = new JSONObject(v);
+            } catch (Exception e) {
+                o = new JSONObject();
+            }
+            done.accept(o);
+        });
+        // Zamknięte w międzyczasie okno nie odpowie – nie blokuj wtedy „Dalej”.
+        a.h.postDelayed(() -> done.accept(new JSONObject()), 3000);
+    }
+
+    static boolean isShare(String link) {
+        return link.contains("utm_medium=afiliacja");
+    }
+
     void confirmShare(String link, Runnable go) {
-        if (link.contains("utm_medium=afiliacja")) {
+        if (isShare(link)) {
             go.run();
             return;
         }
@@ -482,13 +607,8 @@ final class Seria {
     }
 
     void saveReplacement(String link) {
-        a.allegro.evaluateJavascript(MainActivity.JS_SCRAPE, v -> {
-            JSONObject o;
-            try {
-                o = new JSONObject(v);
-            } catch (Exception e) {
-                o = new JSONObject();
-            }
+        if (scraping) return;
+        scrape(o -> {
             if (o.optString("title").isEmpty()) {
                 a.toast("Nie odczytałem tytułu oferty – otwórz stronę oferty i spróbuj ponownie");
                 return;
@@ -675,6 +795,7 @@ final class Seria {
         cancel(autoTimer);
         cancel(reloadTimer);
         reloadTimer = null;
+        scraping = false;
         autoBusy = false;
     }
 
